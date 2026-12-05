@@ -37,19 +37,44 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platform-tools
-            platforms;android-36.1
-            build-tools;36.0.0
+      - name: Configure Android SDK (API 36.1 & Build Tools)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK root not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle & Cache
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name "sdkmanager" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(command -v sdkmanager || true)
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.3.1 & Cache
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Resolve Gradle runner
+        id: gradle_runner
+        run: |
+          if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x ./gradlew
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "Using repository Gradle Wrapper."
+          else
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "Gradle wrapper not found in repository; using setup-gradle 9.3.1."
+          fi
 
       - name: Ensure debug.keystore exists for CI debug builds
         run: |
@@ -77,7 +102,7 @@ jobs:
           fi
 
       - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Upload unit test reports
         if: always()
@@ -90,7 +115,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:assembleDebug --no-daemon --stacktrace
 
       - name: Prepare & verify Debug APK artifact
         id: debug_apk
@@ -154,7 +179,7 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/release-keystore.jks
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:assembleRelease --no-daemon --stacktrace
 
       - name: Verify Release APK signature & stage artifact
         id: release_apk
@@ -163,11 +188,12 @@ jobs:
           RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
           test -f "$RELEASE_APK"
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --verbose "$RELEASE_APK"
           else
-            echo "::warning::apksigner not found in ANDROID_HOME/build-tools; skipping apksigner verify."
+            echo "::warning::apksigner not found in $SDK_ROOT/build-tools; skipping apksigner verify."
           fi
 
           mkdir -p dist
