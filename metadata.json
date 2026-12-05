@@ -1,0 +1,6 @@
+{
+  "name": "Minecraft Skin AI",
+  "description": "AI-powered native Android Minecraft skin generator with local UV texture engine, 3D cuboid preview, pixel editor, and PNG export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

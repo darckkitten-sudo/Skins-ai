@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Minecraft Skin AI</string>
+    <string name="nav_home">Главная</string>
+    <string name="nav_generator">Генератор</string>
+    <string name="nav_library">Библиотека</string>
+    <string name="nav_settings">Настройки</string>
+    <string name="error_empty_prompt">Опишите персонажа перед генерацией скина.</string>
+    <string name="error_ai_timeout">Превышено время ожидания ответа от Gemini. Повторите попытку или выберите локальный шаблон.</string>
+</resources>

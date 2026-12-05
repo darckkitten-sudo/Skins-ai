@@ -1,0 +1,191 @@
+name: Android CI & APK Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Собрать подписанный Release APK (требуются GitHub Secrets)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Restore optional google-services.json from Secret
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            echo "Restored app/google-services.json from GitHub Secret."
+          elif [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json is absent; Google Services plugin runs in passthrough/warn mode."
+          fi
+
+      - name: Run unit and Robolectric tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare & verify Debug APK artifact
+        id: debug_apk
+        run: |
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$DEBUG_APK"
+          mkdir -p dist
+          VERSION_TAG="${GITHUB_REF_NAME:-dev}"
+          SAFE_TAG="${VERSION_TAG//\//-}"
+          OUT_NAME="Minecraft-Skin-AI-debug-${SAFE_TAG}.apk"
+          cp "$DEBUG_APK" "dist/$OUT_NAME"
+          echo "debug_apk_path=dist/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "dist/$OUT_NAME"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-Skin-AI-debug-apk
+          path: ${{ steps.debug_apk.outputs.debug_apk_path }}
+
+      - name: Check signing secrets for Release APK
+        id: signing_check
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          IS_TAG=false
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            IS_TAG=true
+          fi
+
+          HAS_SECRETS=false
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            HAS_SECRETS=true
+          fi
+
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "has_secrets=$HAS_SECRETS" >> "$GITHUB_OUTPUT"
+
+          if [ "$IS_TAG" = "true" ] && [ "$HAS_SECRETS" != "true" ]; then
+            echo "::error::Tag release requires KEYSTORE_BASE64, KEYSTORE_PASSWORD, and KEY_PASSWORD secrets (key alias: upload). Refusing to publish an unsigned APK."
+            exit 1
+          fi
+
+          if [ "$HAS_SECRETS" != "true" ]; then
+            echo "Release signing secrets not configured; skipping signed Release APK step."
+          fi
+
+      - name: Decode release keystore
+        if: steps.signing_check.outputs.has_secrets == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release-keystore.jks"
+          test -s "${{ github.workspace }}/release-keystore.jks"
+
+      - name: Build signed Release APK
+        if: steps.signing_check.outputs.has_secrets == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release-keystore.jks
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Release APK signature & stage artifact
+        id: release_apk
+        if: steps.signing_check.outputs.has_secrets == 'true'
+        run: |
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$RELEASE_APK"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$RELEASE_APK"
+          else
+            echo "::warning::apksigner not found in ANDROID_HOME/build-tools; skipping apksigner verify."
+          fi
+
+          mkdir -p dist
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            OUT_NAME="Minecraft-Skin-AI-${{ github.ref_name }}.apk"
+          else
+            OUT_NAME="Minecraft-Skin-AI-release-${{ github.run_number }}.apk"
+          fi
+          cp "$RELEASE_APK" "dist/$OUT_NAME"
+          echo "release_apk_path=dist/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "dist/$OUT_NAME"
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/release-keystore.jks"
+
+      - name: Upload Signed Release APK artifact
+        if: steps.signing_check.outputs.has_secrets == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-Skin-AI-release-apk
+          path: ${{ steps.release_apk.outputs.release_apk_path }}
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing_check.outputs.has_secrets == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.release_apk.outputs.release_apk_path }}
+          generate_release_notes: true
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-diagnostics
+          path: |
+            app/build/outputs/logs/
+            app/build/reports/
+            build/reports/
+          if-no-files-found: ignore
